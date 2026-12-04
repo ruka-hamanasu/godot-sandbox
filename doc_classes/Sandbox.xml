@@ -38,6 +38,7 @@
 				Allowed objects can be referred to, accessed and potentially manipulated by the sandboxed program, including through a handle the program kept from an earlier call.
 				The entry is keyed by the object's instance ID, and a [RefCounted] is kept alive by it for as long as it is on the list.
 				The list is not affected by loading a new program with [method set_program] or [method load_buffer]; use [method remove_allowed_object] or [method clear_allowed_objects] to change it.
+				While the list is not empty the Sandbox is restricted, so it answers utility functions and built-in methods by [method default_utility_policy] and [method default_builtin_method_policy] unless it has policies of its own: a callback that returns [code]true[/code] allows everything.
 			</description>
 		</method>
 		<method name="address_of" qualifiers="const">
@@ -77,6 +78,23 @@
 			<param index="0" name="program_name" type="String" default="&quot;hello_world&quot;" />
 			<description>
 				Downloads a program from a GitHub release page and returns its binary content as a PackedByteArray. This is a blocking operation that will wait until the download is complete.
+			</description>
+		</method>
+		<method name="default_builtin_method_policy" qualifiers="static">
+			<return type="bool" />
+			<param index="0" name="sandbox" type="Object" />
+			<param index="1" name="type" type="int" />
+			<param index="2" name="method" type="StringName" />
+			<description>
+				The built-in method policy of a restricted Sandbox with none of its own: it refuses [PackedByteArray]'s [code]decode_var[/code], [code]decode_var_size[/code], [code]has_encoded_var[/code] and [code]encode_var[/code], which take [code]allow_objects[/code]. Decoding with it constructs any class the bytes name, and encoding writes out an object's state. Everything else is allowed. A custom policy can call it to keep these refusals.
+			</description>
+		</method>
+		<method name="default_utility_policy" qualifiers="static">
+			<return type="bool" />
+			<param index="0" name="sandbox" type="Object" />
+			<param index="1" name="name" type="StringName" />
+			<description>
+				The utility policy of a restricted Sandbox with none of its own: it refuses [code]str_to_var[/code], which constructs any class its text names (running its constructor and setters) and loads any resource path, and [code]var_to_str[/code], which writes out every stored property of an object past the property policy. Everything else is allowed. A custom policy can call it to keep these refusals.
 			</description>
 		</method>
 		<method name="get_translation_hash" qualifiers="const">
@@ -236,6 +254,21 @@
 				This is used to restrict access to certain resources for security or performance reasons.
 			</description>
 		</method>
+		<method name="is_allowed_builtin_method" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="type" type="int" />
+			<param index="1" name="method" type="StringName" />
+			<description>
+				Checks if the sandboxed program may call the method [param method] of the built-in type [param type] (a [enum Variant.Type]: a [String], an [Array], a [PackedByteArray], ...), or make a [Callable] to it, as [method set_builtin_method_allowed_callback] decides.
+			</description>
+		</method>
+		<method name="is_allowed_utility" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="name" type="StringName" />
+			<description>
+				Checks if the sandboxed program may call the utility function [param name] (such as [code]str_to_var[/code]), as [method set_utility_allowed_callback] decides.
+			</description>
+		</method>
 		<method name="is_binary_translated" qualifiers="const">
 			<return type="bool" />
 			<description>
@@ -357,6 +390,13 @@
 				This can be used to enforce restrictions on property access in the sandboxed program.
 			</description>
 		</method>
+		<method name="set_builtin_method_allowed_callback">
+			<return type="void" />
+			<param index="0" name="instance" type="Callable" />
+			<description>
+				Sets a callback, [code]func(sandbox, type: int, method: StringName) -&gt; bool[/code], that determines whether the sandboxed program may call a method of a built-in type by name, or make a [Callable] to one ([code]Callable.create(value, "method")[/code], [code]value.method[/code] or [code]value["method"][/code]). It is asked before the arguments of a call are known. It is not asked about the methods the compiler turns into dedicated calls ([code]Array.push_back()[/code], [code]Dictionary.get()[/code], [code]String.find()[/code], ...) or about static methods, so it cannot refuse those. Until one is set, a Sandbox under any restriction answers by [method default_builtin_method_policy]; an invalid [Callable] goes back to that. Each call on a built-in value then calls the callback, which costs more than the default. Methods of [Object]s go to [method set_method_allowed_callback] instead.
+			</description>
+		</method>
 		<method name="set_redirect_stdout">
 			<return type="void" />
 			<param index="0" name="callback" type="Callable" />
@@ -378,6 +418,14 @@
 			<description>
 				Sets a callback that determines whether a resource is allowed in the Sandbox.
 				This can be used to restrict access to certain resources for security reasons.
+			</description>
+		</method>
+		<method name="set_utility_allowed_callback">
+			<return type="void" />
+			<param index="0" name="instance" type="Callable" />
+			<description>
+				Sets a callback, [code]func(sandbox, name: StringName) -&gt; bool[/code], that determines whether the sandboxed program may call a utility function that the host runs for it: those that take and give [Variant]s, such as [code]str[/code] (also asked for [code]String()[/code]), [code]hash[/code], [code]str_to_var[/code] and [code]var_to_bytes[/code]. Arithmetic runs in the program, and [code]print()[/code] is not asked about. Until one is set, a Sandbox under any restriction answers by [method default_utility_policy]; an invalid [Callable] goes back to that.
+				A game that wants [code]str_to_var[/code] for plain data can refuse it here and give the program its own function that checks its argument.
 			</description>
 		</method>
 		<method name="vmcall" qualifiers="const vararg">
@@ -496,7 +544,7 @@
 			The maximum number of object references that can be held in the sandboxed program.
 		</member>
 		<member name="restrictions" type="bool" setter="set_restrictions" getter="get_restrictions" default="false">
-			Enables or disables restrictions on the sandboxed program. When enabled, the program will have limited access to the Godot engine's API and resources.
+			Enables or disables restrictions on the sandboxed program. When enabled, the program will have limited access to the Godot engine's API and resources: the class, object, method, property and resource callbacks refuse everything until set. A Sandbox under any restriction (this, or any one callback or allowed object) answers utility functions and built-in methods by [method default_utility_policy] and [method default_builtin_method_policy] until a game sets its own. Disabling restrictions removes every callback, these two included.
 		</member>
 		<member name="precise_simulation" type="bool" setter="set_precise_simulation" getter="get_precise_simulation" default="false">
 			Enables or disables precise simulation mode for the sandboxed program. When enabled, the program will use a more accurate simulation, producing better backtraces and profiling data, but at the cost of performance.

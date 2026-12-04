@@ -525,6 +525,38 @@ static void check_signal_call(const Sandbox &emu, const Variant &signal_variant,
 	}
 }
 
+// A method of a built-in type, called or made into a Callable, under the built-in
+// method policy (Sandbox::is_allowed_builtin_method()).
+static void check_builtin_method(const Sandbox &emu, Variant::Type type, const StringName &method) {
+	if (UNLIKELY(!emu.is_allowed_builtin_method(type, method))) {
+		const String name = String(Variant::get_type_name(type)) + "." + String(method);
+		ERR_PRINT("Banned method called: " + name);
+		throw std::runtime_error("Banned method called: " + std::string(name.utf8().get_data()));
+	}
+}
+
+// A value's member read by name, as `value.method` or `value["method"]`: a method read
+// this way is a Callable to it, as Callable.create() makes, so it is asked about in the
+// same way. A Dictionary's member is always the value under that key (a class instance
+// is one too), never a method, so it is not asked about.
+static void check_member_callable(const Sandbox &emu, const Variant &subject, const Variant &key, const Variant &value) {
+	const Variant::Type type = variant_type(subject);
+	if (LIKELY(variant_type(value) != Variant::CALLABLE) || type == Variant::OBJECT || type == Variant::DICTIONARY)
+		return;
+	const Variant::Type key_type = variant_type(key);
+	if (key_type != Variant::STRING && key_type != Variant::STRING_NAME)
+		return;
+	const StringName name = key;
+	if (!subject.has_method(name))
+		return;
+	if (type == Variant::SIGNAL) {
+		const CharString utf8 = String(name).utf8();
+		check_signal_call(emu, subject, std::string_view(utf8.get_data(), utf8.length()), nullptr, 0);
+	} else {
+		check_builtin_method(emu, type, name);
+	}
+}
+
 static void check_callable_create(const Sandbox &emu, const Variant &target, const Variant &name_arg) {
 	const String name = name_arg;
 	switch (variant_type(target)) {
@@ -537,6 +569,9 @@ static void check_callable_create(const Sandbox &emu, const Variant &target, con
 			check_signal_call(emu, target, std::string_view(utf8.get_data(), utf8.length()), nullptr, 0);
 		} break;
 		default:
+			// A Callable to a value's method can be called where nothing checks it
+			// (Array.map(), a signal), so the policy hears of it when it is made.
+			check_builtin_method(emu, variant_type(target), StringName(name));
 			break;
 	}
 }
@@ -577,6 +612,8 @@ static inline void variant_or_object_call(Sandbox &emu, Variant *vcall,
 
 	if (UNLIKELY(vtype == Variant::SIGNAL)) {
 		check_signal_call(emu, *vcall, method_name, argptrs, argc);
+	} else {
+		check_builtin_method(emu, vtype, method_sn);
 	}
 
 	GDExtensionCallError error;
@@ -1101,6 +1138,42 @@ static inline String utility_stringify(const Sandbox &emu, const GuestVariant &g
 	return BorrowedVariant(emu, gv)->operator String();
 }
 
+// The GDScript name of a utility function the host runs with Variants, for the
+// utility policy (Sandbox::is_allowed_utility()).
+static const StringName &utility_name(Utility_Op op) {
+	static const StringName str("str"), len("len"), to_int("int"), to_float("float"),
+			to_bool("bool"), hash("hash"), var_to_str("var_to_str"), str_to_var("str_to_var"),
+			var_to_bytes("var_to_bytes"), bytes_to_var("bytes_to_var"), type_string("type_string"),
+			type_convert("type_convert"), error_string("error_string"), is_same("is_same"),
+			chr("char"), ord("ord"), rand_from_seed("rand_from_seed"), randomize("randomize"),
+			seed("seed"), is_instance_valid("is_instance_valid"), is_instance_of("is_instance_of"),
+			unknown("");
+	switch (op) {
+		case Utility_Op::STR: return str;
+		case Utility_Op::LEN: return len;
+		case Utility_Op::TO_INT: return to_int;
+		case Utility_Op::TO_FLOAT: return to_float;
+		case Utility_Op::TO_BOOL: return to_bool;
+		case Utility_Op::HASH: return hash;
+		case Utility_Op::VAR_TO_STR: return var_to_str;
+		case Utility_Op::STR_TO_VAR: return str_to_var;
+		case Utility_Op::VAR_TO_BYTES: return var_to_bytes;
+		case Utility_Op::BYTES_TO_VAR: return bytes_to_var;
+		case Utility_Op::TYPE_STRING: return type_string;
+		case Utility_Op::TYPE_CONVERT: return type_convert;
+		case Utility_Op::ERROR_STRING: return error_string;
+		case Utility_Op::IS_SAME: return is_same;
+		case Utility_Op::CHAR: return chr;
+		case Utility_Op::ORD: return ord;
+		case Utility_Op::RAND_FROM_SEED: return rand_from_seed;
+		case Utility_Op::RANDOMIZE: return randomize;
+		case Utility_Op::SEED: return seed;
+		case Utility_Op::IS_INSTANCE_VALID: return is_instance_valid;
+		case Utility_Op::IS_INSTANCE_OF: return is_instance_of;
+		default: return unknown;
+	}
+}
+
 APICALL(api_utility) {
 	auto [op, vres_addr, args_addr, arg_count] = machine.sysargs<Utility_Op, gaddr_t, gaddr_t, unsigned>();
 	SYS_TRACE("utility", int(op), vres_addr, args_addr, arg_count);
@@ -1134,6 +1207,11 @@ APICALL(api_utility) {
 			if (UNLIKELY((op == Utility_Op::RANDOMIZE || op == Utility_Op::SEED) &&
 					!emu.is_fully_unrestricted())) {
 				throw std::runtime_error("utility(): Shared RNG mutation is refused under restrictions");
+			}
+			if (UNLIKELY(!emu.is_allowed_utility(utility_name(op)))) {
+				const StringName &name = utility_name(op);
+				ERR_PRINT("Banned utility function called: " + name);
+				throw std::runtime_error("Banned utility function called: " + std::string(String(name).utf8().get_data()));
 			}
 			// str() takes up to 63 arguments and String() takes none at all;
 			// Binary: type_convert(), is_same(). Unary: the rest.
@@ -2692,6 +2770,8 @@ APICALL(api_obj_property_get) {
 			if (UNLIKELY(var_type == Variant::SIGNAL))
 				check_signal_call(emu, var, method, nullptr, 0);
 			Variant value = var.get_named(member, valid);
+			if (valid && var_type != Variant::SIGNAL)
+				check_member_callable(emu, var, member, value);
 			if (!valid) {
 				ERR_PRINT("api_obj_property_get: " + String(GuestVariant::type_name(var_type)) +
 						" has no member " + member);
@@ -4746,6 +4826,8 @@ APICALL(api_variant_get) {
 		throw std::runtime_error(
 				"Invalid indexed access on " + subject_type + " with key type " + key_type);
 	}
+
+	check_member_callable(emu, *subject, *key, result.get());
 
 	vret->create(emu, std::move(result.get()));
 	machine.set_result(vret->type);

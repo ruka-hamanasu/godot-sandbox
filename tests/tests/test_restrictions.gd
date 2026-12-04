@@ -111,6 +111,109 @@ func test_restriction_callbacks():
 	s.queue_free()
 
 
+func test_utility_and_builtin_method_policies():
+	var s = Sandbox.new()
+	assert_true(s.is_allowed_utility("str_to_var"), "an unrestricted Sandbox allows every utility")
+	assert_true(s.is_allowed_builtin_method(TYPE_PACKED_BYTE_ARRAY, "decode_var"),
+		"an unrestricted Sandbox allows every built-in method")
+
+	# Any restriction brings the defaults, which refuse what makes or writes out
+	# engine objects, and no more.
+	s.set_class_allowed_callback(func(sandbox, name): return name == "Node")
+	assert_false(s.is_allowed_utility("str_to_var"), "a class policy alone brings the default utility policy")
+	s.set_class_allowed_callback(Callable())
+	assert_true(s.is_allowed_utility("str_to_var"), "with no restriction left, nothing is refused")
+
+	s.restrictions = true
+	assert_false(s.is_allowed_utility("str_to_var"), "str_to_var() constructs objects from text")
+	assert_false(s.is_allowed_utility("var_to_str"), "var_to_str() writes out an object's state")
+	assert_true(s.is_allowed_utility("str"), "str() is allowed")
+	assert_true(s.is_allowed_utility("bytes_to_var"), "bytes_to_var() decodes no objects")
+	assert_false(s.is_allowed_builtin_method(TYPE_PACKED_BYTE_ARRAY, "decode_var"), "decode_var() takes allow_objects")
+	assert_false(s.is_allowed_builtin_method(TYPE_PACKED_BYTE_ARRAY, "encode_var"), "encode_var() takes allow_objects")
+	assert_true(s.is_allowed_builtin_method(TYPE_PACKED_BYTE_ARRAY, "size"), "PackedByteArray.size() is allowed")
+	assert_true(s.is_allowed_builtin_method(TYPE_STRING, "repeat"), "String.repeat() is allowed")
+
+	# A game's own policy replaces the default, and can build on it.
+	s.set_utility_allowed_callback(func(sandbox, name): return name != "hash")
+	assert_true(s.is_allowed_utility("str_to_var"), "the game's policy decides")
+	assert_false(s.is_allowed_utility("hash"), "the game's policy decides")
+	s.set_builtin_method_allowed_callback(func(sandbox, type, method):
+		return Sandbox.default_builtin_method_policy(sandbox, type, method) and method != "repeat")
+	assert_false(s.is_allowed_builtin_method(TYPE_STRING, "repeat"), "the game's policy decides")
+	assert_false(s.is_allowed_builtin_method(TYPE_PACKED_BYTE_ARRAY, "decode_var"), "the default it builds on")
+
+	# Turning restrictions on again keeps the game's policies; turning them off removes them.
+	s.restrictions = true
+	assert_false(s.is_allowed_utility("hash"), "enabling restrictions keeps a policy already set")
+	s.restrictions = false
+	assert_true(s.is_allowed_utility("hash"), "disabling restrictions removes the policy")
+	assert_true(s.is_allowed_builtin_method(TYPE_STRING, "repeat"), "disabling restrictions removes the policy")
+	s.queue_free()
+
+
+# What the default policies refuse, refused where a program reaches it: a call, a
+# Callable made with Callable.create(), and a method read as a member or by subscript.
+func test_default_policies_refuse_object_serialization():
+	var compiler : Sandbox = Sandbox.new()
+	compiler.set_program(Sandbox_TestsTests)
+	compiler.restrictions = true
+	const NODE := "PackedByteArray([24,0,0,0,4,0,0,0,78,111,100,101,0,0,0,0])"
+	var elf: PackedByteArray = compiler.vmcall("compile_to_elf", """
+func plain_text():
+	return str_to_var("[1, 2]")
+func object_text():
+	return str_to_var('Object(Node,"name":"x")')
+func object_out(v):
+	return var_to_str(v)
+func size_by_subscript():
+	return %s["si" + "ze"].call()
+func decode_objects():
+	return %s.decode_var(0, true)
+func decode_by_callable():
+	return Callable.create(%s, "decode_" + "var").call(0, true)
+func decode_by_member():
+	var f = %s.decode_var
+	return f.call(0, true)
+func decode_by_subscript():
+	return %s["decode_" + "var"].call(0, true)
+""" % [NODE, NODE, NODE, NODE, NODE])
+	assert_false(elf.is_empty(), "the program should compile")
+
+	var s := Sandbox.new()
+	s.load_buffer(elf)
+	assert_eq(s.vmcall("plain_text"), [1, 2], "unrestricted: str_to_var() works")
+	s.restrictions = true
+	assert_eq(s.vmcall("size_by_subscript"), 16, "restricted: a harmless method by subscript works")
+
+	var objects := Performance.get_monitor(Performance.OBJECT_COUNT)
+	var exceptions := 0
+	for refused in [["plain_text", "Banned utility function called: str_to_var"],
+			["object_text", "Banned utility function called: str_to_var"],
+			["decode_objects", "Banned method called: PackedByteArray.decode_var"],
+			["decode_by_callable", "Banned method called: PackedByteArray.decode_var"],
+			["decode_by_member", "Banned method called: PackedByteArray.decode_var"],
+			["decode_by_subscript", "Banned method called: PackedByteArray.decode_var"]]:
+		exceptions = s.get_exceptions()
+		s.vmcall(refused[0])
+		assert_engine_error(refused[1])
+		assert_engine_error("Exception: " + refused[1])
+		assert_eq(s.get_exceptions(), exceptions + 1, "%s() is refused" % refused[0])
+	exceptions = s.get_exceptions()
+	s.vmcall("object_out", 1)
+	assert_engine_error("Banned utility function called: var_to_str")
+	assert_engine_error("Exception: Banned utility function called: var_to_str")
+	assert_eq(s.get_exceptions(), exceptions + 1, "var_to_str() is refused")
+	assert_true(Performance.get_monitor(Performance.OBJECT_COUNT) <= objects, "no object was constructed")
+
+	# A game that wants str_to_var() for plain data can allow it.
+	s.set_utility_allowed_callback(func(sandbox, name): return name != "var_to_str")
+	assert_eq(s.vmcall("plain_text"), [1, 2], "a game's policy can allow str_to_var()")
+
+	s.queue_free()
+	compiler.queue_free()
+
+
 func test_insanity():
 	var s = Sandbox.new()
 	s.set_program(Sandbox_TestsTests)

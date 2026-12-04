@@ -206,6 +206,12 @@ void Sandbox::_bind_methods() {
 			static_cast<bool (Sandbox::*)(godot::Object *, const Variant &, bool) const>(&Sandbox::is_allowed_property), DEFVAL(true));
 	ClassDB::bind_method(D_METHOD("is_allowed_resource", "res"), &Sandbox::is_allowed_resource);
 	ClassDB::bind_static_method("Sandbox", D_METHOD("restrictive_callback_function", "arg"), &Sandbox::restrictive_callback_function);
+	ClassDB::bind_method(D_METHOD("set_utility_allowed_callback", "instance"), &Sandbox::set_utility_allowed_callback);
+	ClassDB::bind_method(D_METHOD("set_builtin_method_allowed_callback", "instance"), &Sandbox::set_builtin_method_allowed_callback);
+	ClassDB::bind_method(D_METHOD("is_allowed_utility", "name"), &Sandbox::is_allowed_utility);
+	ClassDB::bind_method(D_METHOD("is_allowed_builtin_method", "type", "method"), &Sandbox::is_allowed_builtin_method);
+	ClassDB::bind_static_method("Sandbox", D_METHOD("default_utility_policy", "sandbox", "name"), &Sandbox::default_utility_policy);
+	ClassDB::bind_static_method("Sandbox", D_METHOD("default_builtin_method_policy", "sandbox", "type", "method"), &Sandbox::default_builtin_method_policy);
 
 	// Internal testing, debugging and introspection.
 	ClassDB::bind_method(D_METHOD("set_redirect_stdout", "callback"), &Sandbox::set_redirect_stdout);
@@ -2937,6 +2943,10 @@ bool Sandbox::is_sandbox_function(const StringName &p_function) const {
 		"is_allowed_method",
 		"set_property_allowed_callback",
 		"is_allowed_property",
+		"set_utility_allowed_callback",
+		"is_allowed_utility",
+		"set_builtin_method_allowed_callback",
+		"is_allowed_builtin_method",
 
 		"get_hotspots",
 		"clear_hotspots",

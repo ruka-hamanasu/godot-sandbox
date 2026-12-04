@@ -130,6 +130,8 @@ public:
 		RESTRICT_METHODS = 8,
 		RESTRICT_PROPERTIES = 16,
 		RESTRICT_ALLOWED_OBJECTS = 32,
+		RESTRICT_UTILITIES = 64,
+		RESTRICT_BUILTIN_METHODS = 128, // The last bit of m_restriction_flags (uint8_t).
 	};
 	struct Restrictions {
 		Callable objects;
@@ -137,6 +139,8 @@ public:
 		Callable resources;
 		Callable methods;
 		Callable properties;
+		Callable utilities;
+		Callable builtin_methods;
 		std::unordered_set<uint64_t> allowed_objects;
 		std::unordered_map<uint64_t, Ref<RefCounted>> allowed_object_refs;
 	};
@@ -786,6 +790,53 @@ public:
 	/// @brief Set a callback to check if a property is allowed in the sandbox.
 	/// @param callback The callable to check if a property is allowed.
 	void set_property_allowed_callback(const Callable &callback);
+
+	/// @brief Check if the guest may call a utility function that the host runs for it.
+	/// @param name The function's GDScript name, e.g. "str_to_var".
+	/// @note Only for the utility functions the host runs with Variants (str(),
+	/// str_to_var(), var_to_bytes(), ...); arithmetic runs in the guest, and print()
+	/// is not asked. A Sandbox under any restriction with no callback set answers by
+	/// default_utility_policy(); an unrestricted one allows everything.
+	bool is_allowed_utility(const StringName &name) const {
+		if (LIKELY(m_restriction_flags == 0))
+			return true;
+		if ((m_restriction_flags & RESTRICT_UTILITIES) == 0)
+			return default_utility_policy(nullptr, name);
+		return m_restrictions->utilities.call(this, name);
+	}
+
+	/// @brief Set a callback, (sandbox, name) -> bool, to check if a utility function is allowed.
+	void set_utility_allowed_callback(const Callable &callback);
+
+	/// @brief Check if the guest may call a method of a built-in type (a String, an
+	/// Array, a PackedByteArray, ...) by name, or make a Callable to one.
+	/// @param type The value's Variant::Type.
+	/// @param method The name of the method.
+	/// @note Asked where the host calls a method by name and where a Callable to one
+	/// is made; the methods the compiler lowers to dedicated calls (Array.push_back(),
+	/// Dictionary.get(), String.find(), ...) and static methods are not asked. A
+	/// Sandbox under any restriction with no callback set answers by
+	/// default_builtin_method_policy(); an unrestricted one allows everything.
+	bool is_allowed_builtin_method(int type, const StringName &method) const {
+		if (LIKELY(m_restriction_flags == 0))
+			return true;
+		if ((m_restriction_flags & RESTRICT_BUILTIN_METHODS) == 0)
+			return default_builtin_method_policy(nullptr, type, method);
+		return m_restrictions->builtin_methods.call(this, type, method);
+	}
+
+	/// @brief Set a callback, (sandbox, type, method) -> bool, to check if a method
+	/// of a built-in type is allowed.
+	void set_builtin_method_allowed_callback(const Callable &callback);
+
+	/// @brief The utility functions a restricted Sandbox refuses until the game
+	/// sets its own policy: those the engine runs on the host that construct engine
+	/// objects or load resources from their argument, or write out an object's state.
+	static bool default_utility_policy(godot::Object *sandbox, const StringName &name);
+
+	/// @brief The methods of built-in types a restricted Sandbox refuses until the
+	/// game sets its own policy, for the same reason as default_utility_policy().
+	static bool default_builtin_method_policy(godot::Object *sandbox, int type, const StringName &method);
 
 	/// @brief A falsy function used when restrictions are enabled.
 	/// @return Always returns false.

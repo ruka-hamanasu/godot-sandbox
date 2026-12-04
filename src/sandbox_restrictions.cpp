@@ -41,6 +41,13 @@ void Sandbox::set_restrictions(bool enable) {
 			set_restriction_callback(slot, bit, Callable());
 		}
 	}
+	// The utility and built-in method policies need nothing set: under any restriction
+	// a Sandbox without its own answers by the defaults. Turning restrictions off
+	// removes a game's own, as it does the five above.
+	if (!enable) {
+		set_restriction_callback(&Restrictions::utilities, RESTRICT_UTILITIES, Callable());
+		set_restriction_callback(&Restrictions::builtin_methods, RESTRICT_BUILTIN_METHODS, Callable());
+	}
 	safegdscript_class_restrictions_changed(*this);
 }
 
@@ -165,4 +172,43 @@ void Sandbox::set_property_allowed_callback(const Callable &callback) {
 	}
 	set_restriction_callback(&Restrictions::properties, RESTRICT_PROPERTIES, callback);
 	safegdscript_class_restrictions_changed(*this);
+}
+
+void Sandbox::set_utility_allowed_callback(const Callable &callback) {
+	if (is_in_vmcall()) {
+		ERR_PRINT("Cannot set utility allowed callback during a VM call.");
+		return;
+	}
+	set_restriction_callback(&Restrictions::utilities, RESTRICT_UTILITIES, callback);
+	safegdscript_class_restrictions_changed(*this);
+}
+
+void Sandbox::set_builtin_method_allowed_callback(const Callable &callback) {
+	if (is_in_vmcall()) {
+		ERR_PRINT("Cannot set built-in method allowed callback during a VM call.");
+		return;
+	}
+	set_restriction_callback(&Restrictions::builtin_methods, RESTRICT_BUILTIN_METHODS, callback);
+	safegdscript_class_restrictions_changed(*this);
+}
+
+// The engine runs these on the host and asks no policy. str_to_var() constructs any
+// class its text names (Object(...): constructor and setters run) and loads any path
+// (Resource(...)); var_to_str() writes out every stored property of an object it is
+// given, past the property policy.
+bool Sandbox::default_utility_policy(godot::Object *, const StringName &name) {
+	static const StringName str_to_var("str_to_var"), var_to_str("var_to_str");
+	return name != str_to_var && name != var_to_str;
+}
+
+// The PackedByteArray methods that take allow_objects: decoding constructs any class
+// the bytes name, and encoding writes out an object's state. A policy hears a method
+// by name, also when a Callable to it is made, before its arguments are known.
+bool Sandbox::default_builtin_method_policy(godot::Object *, int type, const StringName &method) {
+	if (type != Variant::PACKED_BYTE_ARRAY)
+		return true;
+	static const StringName decode_var("decode_var"), decode_var_size("decode_var_size"),
+			has_encoded_var("has_encoded_var"), encode_var("encode_var");
+	return method != decode_var && method != decode_var_size && method != has_encoded_var &&
+			method != encode_var;
 }

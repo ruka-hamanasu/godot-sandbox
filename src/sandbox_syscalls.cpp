@@ -214,61 +214,58 @@ static inline void variant_callp(Variant *self, const StringName &method, const 
 // refused it), and var_to_str() writes out every stored property of an object, past
 // the property policy. So a sandbox under any restriction refuses the object forms.
 
-// Whether `text` holds a str_to_var() construct that makes or loads an object:
-// Object(...), Resource(...), SubResource(...) or ExtResource(...), an identifier
-// then '(' with only blanks between. A string literal holding one is refused too.
+// Whether `text` names a str_to_var() construct that makes or loads an object:
+// Object, Resource, SubResource or ExtResource as a whole identifier, whatever follows
+// it. Godot's tokenizer skips any character up to 32 and a `;` comment before the
+// `(`, so looking for the parenthesis would miss forms it takes. The cost is that a
+// string literal holding one of the words is refused too.
 static bool variant_text_constructs_objects(const String &text) {
 	static const char *const constructors[] = { "Object", "Resource", "SubResource", "ExtResource" };
 	const int64_t length = text.length();
+	const auto is_identifier_char = [](char32_t c) { return c == '_' || is_ascii_alphanumeric_char(c); };
 	for (const char *ctor : constructors) {
 		const String name(ctor);
 		int64_t from = 0;
 		while ((from = text.find(name, from)) >= 0) {
 			const int64_t at = from;
 			from += name.length();
-			if (at > 0) {
-				const char32_t before = text[at - 1];
-				if (before == '_' || is_ascii_alphanumeric_char(before)) {
-					continue;
-				}
+			if (at > 0 && is_identifier_char(text[at - 1])) {
+				continue;
 			}
-			int64_t next = from;
-			while (next < length && (text[next] == ' ' || text[next] == '\t' || text[next] == '\n' || text[next] == '\r')) {
-				next++;
+			if (from < length && is_identifier_char(text[from])) {
+				continue;
 			}
-			if (next < length && text[next] == '(') {
-				return true;
-			}
+			return true;
 		}
 	}
 	return false;
 }
 
-// Whether `value` is or holds an Object, through Arrays and Dictionaries.
-static bool variant_holds_object(const Variant &value, int depth = 0) {
+// Whether `value` is or holds an Object, through Arrays and Dictionaries. A value
+// too large or too deep to look through in `budget` steps counts as holding one, so
+// a container that holds itself (or the same one many times over) costs no more.
+static bool variant_holds_object(const Variant &value, int64_t &budget, int depth) {
+	if (--budget < 0 || depth > 64) {
+		return true;
+	}
 	switch (value.get_type()) {
 		case Variant::OBJECT:
 			return true;
 		case Variant::ARRAY: {
-			if (depth > 64) {
-				return true;
-			}
 			const Array array = value;
 			for (int64_t i = 0; i < array.size(); i++) {
-				if (variant_holds_object(array[i], depth + 1)) {
+				if (variant_holds_object(array[i], budget, depth + 1)) {
 					return true;
 				}
 			}
 			return false;
 		}
 		case Variant::DICTIONARY: {
-			if (depth > 64) {
-				return true;
-			}
 			const Dictionary dict = value;
 			const Array keys = dict.keys();
 			for (int64_t i = 0; i < keys.size(); i++) {
-				if (variant_holds_object(keys[i], depth + 1) || variant_holds_object(dict[keys[i]], depth + 1)) {
+				if (variant_holds_object(keys[i], budget, depth + 1) ||
+						variant_holds_object(dict[keys[i]], budget, depth + 1)) {
 					return true;
 				}
 			}
@@ -279,23 +276,54 @@ static bool variant_holds_object(const Variant &value, int depth = 0) {
 	}
 }
 
-// PackedByteArray's encode_var/decode_var family with allow_objects set.
+static bool variant_holds_object(const Variant &value) {
+	int64_t budget = 100'000;
+	return variant_holds_object(value, budget, 0);
+}
+
+// PackedByteArray's encode_var/decode_var family: the index of its allow_objects
+// argument, or -1 for any other method.
+static int packed_byte_array_allow_objects_arg(const StringName &method) {
+	static const StringName decode_var("decode_var"), decode_var_size("decode_var_size"),
+			has_encoded_var("has_encoded_var"), encode_var("encode_var");
+	if (method == decode_var || method == decode_var_size || method == has_encoded_var) {
+		return 1;
+	}
+	if (method == encode_var) {
+		return 2;
+	}
+	return -1;
+}
+
+[[noreturn]] static void refuse_packed_byte_array(const StringName &method, const char *what) {
+	throw std::runtime_error("PackedByteArray::" + std::string(String(method).utf8().get_data()) +
+			"(): " + what + " in a restricted sandbox");
+}
+
+// A call of that family with allow_objects set, or encode_var() of an object (whose
+// encoding is the engine's ObjectID).
 static void check_packed_byte_array_call(const Sandbox &emu, const StringName &method,
 		const Variant **args, int argc) {
 	if (emu.is_fully_unrestricted()) {
 		return;
 	}
-	static const StringName decode_var("decode_var"), decode_var_size("decode_var_size"),
-			has_encoded_var("has_encoded_var"), encode_var("encode_var");
-	int allow_objects = -1;
-	if (method == decode_var || method == decode_var_size || method == has_encoded_var) {
-		allow_objects = 1;
-	} else if (method == encode_var) {
-		allow_objects = 2;
-	}
+	const int allow_objects = packed_byte_array_allow_objects_arg(method);
 	if (allow_objects >= 0 && argc > allow_objects && args[allow_objects]->booleanize()) {
-		throw std::runtime_error("PackedByteArray::" + std::string(String(method).utf8().get_data()) +
-				"(): objects are not allowed in a restricted sandbox");
+		refuse_packed_byte_array(method, "objects are not allowed");
+	}
+	if (allow_objects == 2 && argc > 1 && variant_holds_object(*args[1])) {
+		refuse_packed_byte_array(method, "objects are not allowed");
+	}
+}
+
+// A Callable to a method of that family (Callable.create(bytes, "decode_var"), or
+// `bytes.decode_var` read as a member). Its arguments are not known until it is
+// called, and it can be called from places that check nothing (Array.map(), a
+// signal), so the reference itself is refused.
+static void check_packed_byte_array_reference(const Sandbox &emu, const Variant &target, const StringName &method) {
+	if (!emu.is_fully_unrestricted() && variant_type(target) == Variant::PACKED_BYTE_ARRAY &&
+			packed_byte_array_allow_objects_arg(method) >= 0) {
+		refuse_packed_byte_array(method, "a method reference is not allowed");
 	}
 }
 
@@ -626,6 +654,9 @@ static void check_callable_create(const Sandbox &emu, const Variant &target, con
 			const CharString utf8 = name.utf8();
 			check_signal_call(emu, target, std::string_view(utf8.get_data(), utf8.length()), nullptr, 0);
 		} break;
+		case Variant::PACKED_BYTE_ARRAY:
+			check_packed_byte_array_reference(emu, target, StringName(name));
+			break;
 		default:
 			break;
 	}
@@ -1317,6 +1348,9 @@ APICALL(api_utility) {
 					break;
 				case Utility_Op::VAR_TO_BYTES:
 					PENALIZE(50'000);
+					if (!emu.is_fully_unrestricted() && variant_holds_object(*arg(0))) {
+						throw std::runtime_error("var_to_bytes(): objects are not allowed in a restricted sandbox");
+					}
 					vres->create(emu, UtilityFunctions::var_to_bytes(*arg(0)));
 					break;
 				case Utility_Op::BYTES_TO_VAR:
@@ -2789,6 +2823,8 @@ APICALL(api_obj_property_get) {
 			const StringName &member = cached_member->sname;
 			if (UNLIKELY(var_type == Variant::SIGNAL))
 				check_signal_call(emu, var, method, nullptr, 0);
+			else if (UNLIKELY(var_type == Variant::PACKED_BYTE_ARRAY))
+				check_packed_byte_array_reference(emu, var, member);
 			Variant value = var.get_named(member, valid);
 			if (!valid) {
 				ERR_PRINT("api_obj_property_get: " + String(GuestVariant::type_name(var_type)) +

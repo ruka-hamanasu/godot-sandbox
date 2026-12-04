@@ -209,6 +209,96 @@ static inline void variant_callp(Variant *self, const StringName &method, const 
 	result.mark_constructed();
 }
 
+// Engine serialization runs on the host and asks no policy. Decoding can construct
+// any class (its constructor and setters run, and the object leaks when the guest is
+// refused it), and var_to_str() writes out every stored property of an object, past
+// the property policy. So a sandbox under any restriction refuses the object forms.
+
+// Whether `text` holds a str_to_var() construct that makes or loads an object:
+// Object(...), Resource(...), SubResource(...) or ExtResource(...), an identifier
+// then '(' with only blanks between. A string literal holding one is refused too.
+static bool variant_text_constructs_objects(const String &text) {
+	static const char *const constructors[] = { "Object", "Resource", "SubResource", "ExtResource" };
+	const int64_t length = text.length();
+	for (const char *ctor : constructors) {
+		const String name(ctor);
+		int64_t from = 0;
+		while ((from = text.find(name, from)) >= 0) {
+			const int64_t at = from;
+			from += name.length();
+			if (at > 0) {
+				const char32_t before = text[at - 1];
+				if (before == '_' || is_ascii_alphanumeric_char(before)) {
+					continue;
+				}
+			}
+			int64_t next = from;
+			while (next < length && (text[next] == ' ' || text[next] == '\t' || text[next] == '\n' || text[next] == '\r')) {
+				next++;
+			}
+			if (next < length && text[next] == '(') {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+// Whether `value` is or holds an Object, through Arrays and Dictionaries.
+static bool variant_holds_object(const Variant &value, int depth = 0) {
+	switch (value.get_type()) {
+		case Variant::OBJECT:
+			return true;
+		case Variant::ARRAY: {
+			if (depth > 64) {
+				return true;
+			}
+			const Array array = value;
+			for (int64_t i = 0; i < array.size(); i++) {
+				if (variant_holds_object(array[i], depth + 1)) {
+					return true;
+				}
+			}
+			return false;
+		}
+		case Variant::DICTIONARY: {
+			if (depth > 64) {
+				return true;
+			}
+			const Dictionary dict = value;
+			const Array keys = dict.keys();
+			for (int64_t i = 0; i < keys.size(); i++) {
+				if (variant_holds_object(keys[i], depth + 1) || variant_holds_object(dict[keys[i]], depth + 1)) {
+					return true;
+				}
+			}
+			return false;
+		}
+		default:
+			return false;
+	}
+}
+
+// PackedByteArray's encode_var/decode_var family with allow_objects set.
+static void check_packed_byte_array_call(const Sandbox &emu, const StringName &method,
+		const Variant **args, int argc) {
+	if (emu.is_fully_unrestricted()) {
+		return;
+	}
+	static const StringName decode_var("decode_var"), decode_var_size("decode_var_size"),
+			has_encoded_var("has_encoded_var"), encode_var("encode_var");
+	int allow_objects = -1;
+	if (method == decode_var || method == decode_var_size || method == has_encoded_var) {
+		allow_objects = 1;
+	} else if (method == encode_var) {
+		allow_objects = 2;
+	}
+	if (allow_objects >= 0 && argc > allow_objects && args[allow_objects]->booleanize()) {
+		throw std::runtime_error("PackedByteArray::" + std::string(String(method).utf8().get_data()) +
+				"(): objects are not allowed in a restricted sandbox");
+	}
+}
+
 // A guest class that extends an engine class is a Dictionary holding that engine
 // object under `@base`, alongside the class's own fields. The guest keeps the
 // Dictionary, but Godot only knows the object: an engine method takes it as an
@@ -577,6 +667,8 @@ static inline void variant_or_object_call(Sandbox &emu, Variant *vcall,
 
 	if (UNLIKELY(vtype == Variant::SIGNAL)) {
 		check_signal_call(emu, *vcall, method_name, argptrs, argc);
+	} else if (UNLIKELY(vtype == Variant::PACKED_BYTE_ARRAY)) {
+		check_packed_byte_array_call(emu, method_sn, argptrs, argc);
 	}
 
 	GDExtensionCallError error;
@@ -1211,10 +1303,16 @@ APICALL(api_utility) {
 					break;
 				case Utility_Op::VAR_TO_STR:
 					PENALIZE(50'000);
+					if (!emu.is_fully_unrestricted() && variant_holds_object(*arg(0))) {
+						throw std::runtime_error("var_to_str(): objects are not allowed in a restricted sandbox");
+					}
 					vres->create(emu, UtilityFunctions::var_to_str(*arg(0)));
 					break;
 				case Utility_Op::STR_TO_VAR:
 					PENALIZE(50'000);
+					if (!emu.is_fully_unrestricted() && variant_text_constructs_objects(String(*arg(0)))) {
+						throw std::runtime_error("str_to_var(): objects are not allowed in a restricted sandbox");
+					}
 					vres->create(emu, UtilityFunctions::str_to_var(*arg(0)));
 					break;
 				case Utility_Op::VAR_TO_BYTES:

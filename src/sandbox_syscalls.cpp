@@ -241,16 +241,23 @@ static bool variant_text_constructs_objects(const String &text) {
 	return false;
 }
 
-// Whether `value` is or holds an Object, through Arrays and Dictionaries. A value
-// too large or too deep to look through in `budget` steps counts as holding one, so
-// a container that holds itself (or the same one many times over) costs no more.
+// Whether `value` is or holds an Object, through Arrays and Dictionaries. Each
+// container looked into costs a step; past `budget` steps, or 64 deep, a value counts
+// as holding one, so a container that holds itself (or the same one many times over)
+// costs no more. Plain values cost nothing, so a large array of them is looked
+// through in time linear in its size.
 static bool variant_holds_object(const Variant &value, int64_t &budget, int depth) {
+	const Variant::Type type = value.get_type();
+	if (type == Variant::OBJECT) {
+		return true;
+	}
+	if (type != Variant::ARRAY && type != Variant::DICTIONARY) {
+		return false;
+	}
 	if (--budget < 0 || depth > 64) {
 		return true;
 	}
-	switch (value.get_type()) {
-		case Variant::OBJECT:
-			return true;
+	switch (type) {
 		case Variant::ARRAY: {
 			const Array array = value;
 			for (int64_t i = 0; i < array.size(); i++) {

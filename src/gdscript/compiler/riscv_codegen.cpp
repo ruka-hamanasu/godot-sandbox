@@ -3172,6 +3172,39 @@ void RISCVCodeGen::gen_binary_op(const IRInstruction& instr) {
 
 		if (instr.type_hint == Variant::INT) {
 			int64_t imm;
+			// A divisor not known to be non-zero: RISC-V's div gives -1 and rem
+			// the dividend for zero, where Godot raises "Division by zero error".
+			// Zero goes to the host, which raises it.
+			if ((instr.opcode == IROpcode::DIV || instr.opcode == IROpcode::MOD) &&
+				!(constant_int(rhs_vreg_local, imm) && imm != 0))
+			{
+				spill_around_syscall({REG_A0, REG_A1, REG_A2, REG_A3});
+				const std::string host = gen_local_label(".div_zero");
+				const std::string done = gen_local_label(".div_done");
+				const uint8_t divisor = emit_int_operand(REG_T1, rhs_vreg_local, rhs_offset);
+				mark_label_use(host, m_code.size());
+				emit_beq(divisor, REG_ZERO, 0);
+				emit_typed_int_binary_op(dst_vreg, dst_offset, lhs_offset, rhs_offset, instr.opcode,
+					lhs_vreg_local, rhs_vreg_local);
+				mark_label_use(done, m_code.size());
+				emit_jal(REG_ZERO, 0);
+				define_label(host);
+				// The operands may live in registers: write both to their slots as
+				// INT Variants first, so the host sees int / 0.
+				const uint8_t dividend = emit_int_operand(REG_T0, lhs_vreg_local, lhs_offset);
+				emit_store_variant_int(dividend, REG_SP, lhs_offset);
+				emit_li(REG_T2, Variant::INT);
+				emit_sw(REG_T2, REG_SP, lhs_offset + VARIANT_TYPE_OFFSET);
+				emit_sw(REG_T2, REG_SP, rhs_offset + VARIANT_TYPE_OFFSET);
+				emit_store_variant_int(REG_ZERO, REG_SP, rhs_offset);
+				emit_variant_eval(dst_offset, lhs_offset, rhs_offset, ir_variant_operator(instr.opcode), false);
+				// Godot's host raises; a host that does not leaves an INT, which
+				// goes where the native path's result would.
+				emit_load_variant_int(REG_T2, REG_SP, dst_offset);
+				emit_typed_int_result(dst_vreg, dst_offset, REG_T2);
+				define_label(done);
+				return;
+			}
 			if (folds_to_immediate(instr, 2) &&
 				constant_int(rhs_vreg_local, imm)) {
 				emit_typed_int_binary_op_imm(dst_vreg, dst_offset, lhs_offset, imm, instr.opcode, lhs_vreg_local);
@@ -3189,6 +3222,13 @@ void RISCVCodeGen::gen_binary_op(const IRInstruction& instr) {
 		} else if (instr.type_hint == Variant::FLOAT) {
 			emit_typed_float_binary_op(dst_vreg, dst_offset, lhs_vreg_local, lhs_offset,
 				rhs_vreg_local, rhs_offset, instr.opcode);
+			return;
+		} else if (TypeHintUtils::is_int_vector(instr.type_hint) &&
+			(instr.opcode == IROpcode::DIV || instr.opcode == IROpcode::MOD))
+		{
+			// An integer vector's division goes to the host, which raises Godot's
+			// error for a zero component; RISC-V's div would not.
+			emit_variant_eval(dst_offset, lhs_offset, rhs_offset, ir_variant_operator(instr.opcode), true);
 			return;
 		} else if (TypeHintUtils::is_vector(instr.type_hint)) {
 			const bool lhs_vector = TypeHintUtils::is_vector(instr.lhs_type_hint);
@@ -7741,12 +7781,19 @@ bool RISCVCodeGen::instruction_may_ecall(const IRInstruction& instr) const {
 	const auto hint = instr.type_hint;
 
 	switch (instr.opcode) {
+		// An integer division reaches the host for a zero divisor (gen_binary_op).
+		case IROpcode::DIV:
+		case IROpcode::MOD:
+			if (both_reg && (hint == Variant::INT || TypeHintUtils::is_int_vector(hint))) {
+				int64_t divisor;
+				return !(hint == Variant::INT && constant_int(instr.operands[2].reg_index(), divisor) &&
+					divisor != 0);
+			}
+			return !(both_reg && (hint == Variant::FLOAT || TypeHintUtils::is_vector(hint)));
 		// Native for INT, FLOAT, vectors. POW/IN always host.
 		case IROpcode::ADD:
 		case IROpcode::SUB:
 		case IROpcode::MUL:
-		case IROpcode::DIV:
-		case IROpcode::MOD:
 		case IROpcode::BIT_AND:
 		case IROpcode::BIT_OR:
 		case IROpcode::BIT_XOR:

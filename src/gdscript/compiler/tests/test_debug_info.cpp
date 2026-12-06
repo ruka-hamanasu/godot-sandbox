@@ -301,6 +301,38 @@ void test_call_stack_mid_call() {
 	}
 }
 
+// Captured at Variant evaluation (ECALL_VEVAL): where the host would raise.
+uint64_t veval_pc = 0;
+
+void capture_veval(machine_t& machine) {
+	veval_pc = machine.cpu.pc();
+	machine.stop();
+}
+
+void test_division_by_zero_names_its_line() {
+	// The host raises on int / 0; its error names the line from PC, so the
+	// call must publish it (a full ECALL, not the counted instruction).
+	const std::string source =
+		"func test():\n" // 1
+		"\tvar total: int = 0\n" // 2
+		"\tvar d: int = 0\n" // 3
+		"\ttotal += 1\n" // 4
+		"\treturn 12 / d + total\n"; // 5
+
+	const Program program = compile(source, false);
+	if (program.elf.empty()) {
+		return;
+	}
+	auto machine = boot(program.elf);
+	machine_t::install_syscall_handler(502, capture_veval); // ECALL_VEVAL
+	veval_pc = 0;
+	run(*machine, "test");
+	machine_t::install_syscall_handler(502, fail_on_syscall);
+	check(veval_pc != 0, "the division by zero reached the host");
+	check_eq(program.lines.line_for_address(uint32_t(veval_pc)), uint32_t(5),
+		"the host sees the division's line");
+}
+
 void test_depth_balances() {
 	const std::string source =
 		"func leaf(n):\n"
@@ -351,6 +383,7 @@ int main() {
 	test_header();
 	test_call_stack_mid_call();
 	test_depth_balances();
+	test_division_by_zero_names_its_line();
 	test_overflow_keeps_counting();
 
 	if (failures > 0) {

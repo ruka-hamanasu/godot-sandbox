@@ -33,6 +33,23 @@ func test():
 	var b = 5
 	return a / b * 100 + a % b
 )" },
+		{ "typed_int_division_by_zero", R"(
+func test():
+	var total: int = 0
+	var d: int = 2
+	for i in range(3):
+		total += 12 / d * 10 + 7 % d
+		d -= 1
+	return total
+)" },
+		{ "typed_int_division_by_zero_in_a_loop", R"(
+func test():
+	var total: int = 0
+	for i in range(4):
+		var d: int = 2 - i
+		total += 100 / d + 100 % d
+	return total
+)" },
 		{ "negative_and_unary", R"(
 func test():
 	var a = -12

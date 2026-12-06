@@ -3197,7 +3197,15 @@ void RISCVCodeGen::gen_binary_op(const IRInstruction& instr) {
 				emit_sw(REG_T2, REG_SP, lhs_offset + VARIANT_TYPE_OFFSET);
 				emit_sw(REG_T2, REG_SP, rhs_offset + VARIANT_TYPE_OFFSET);
 				emit_store_variant_int(REG_ZERO, REG_SP, rhs_offset);
-				emit_variant_eval(dst_offset, lhs_offset, rhs_offset, ir_variant_operator(instr.opcode), false);
+				// A full ECALL, not the counted custom instruction, which enters the
+				// handler without publishing PC: the error then names this line, not
+				// the function's first. This path is cold.
+				emit_li(REG_A0, ir_variant_operator(instr.opcode));
+				emit_add_offset(REG_A1, REG_SP, lhs_offset);
+				emit_add_offset(REG_A2, REG_SP, rhs_offset);
+				emit_add_offset(REG_A3, REG_SP, dst_offset);
+				emit_li(REG_A7, ECALL_VEVAL);
+				emit_ecall();
 				// Godot's host raises; a host that does not leaves an INT, which
 				// goes where the native path's result would.
 				emit_load_variant_int(REG_T2, REG_SP, dst_offset);

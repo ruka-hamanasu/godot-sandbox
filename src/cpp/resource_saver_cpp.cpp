@@ -7,6 +7,7 @@
 #include "../sandbox_project_settings.h"
 #include "script_cpp.h"
 #include <libriscv/util/threadpool.h>
+#include <mutex>
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/editor_file_system.hpp>
 #include <godot_cpp/classes/editor_interface.hpp>
@@ -75,6 +76,10 @@ add_sandbox_program_at(example.elf ../src
 )
 )";
 
+// Guards making and stopping the pool: two saves at once on different threads must not each
+// make one (the second would destroy the first's while it enqueues).
+static std::mutex thread_pool_mutex;
+
 void ResourceFormatSaverCPP::init() {
 	// The compiler thread starts with the first asynchronous build (_save), not here: a game
 	// that never builds C++ needs no idle thread, and a web export without threads cannot
@@ -85,10 +90,13 @@ void ResourceFormatSaverCPP::init() {
 }
 
 void ResourceFormatSaverCPP::deinit() {
-	// Stop the thread pool
-	thread_pool.reset();
-	// Unregister the CPPScript resource saver
+	// Unregister the CPPScript resource saver first, so no save starts a pool once it is stopped
 	ResourceSaver::get_singleton()->remove_resource_format_saver(cpp_saver);
+	// Stop the thread pool
+	{
+		std::lock_guard<std::mutex> lock(thread_pool_mutex);
+		thread_pool.reset();
+	}
 	cpp_saver.unref();
 }
 
@@ -419,19 +427,20 @@ Error ResourceFormatSaverCPP::_save(const Ref<Resource> &p_resource, const Strin
 				}
 			};
 
-			// If async compilation is enabled, enqueue the builder to the thread pool
 #if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
-			constexpr bool can_thread = false; // a web build without threads
+			// A web build without threads has no pool: build here
+			builder();
 #else
-			constexpr bool can_thread = true;
-#endif
-			if (can_thread && SandboxProjectSettings::async_compilation()) {
+			// If async compilation is enabled, enqueue the builder to the thread pool
+			if (SandboxProjectSettings::async_compilation()) {
+				std::lock_guard<std::mutex> lock(thread_pool_mutex);
 				if (!thread_pool)
 					thread_pool = std::make_unique<riscv::ThreadPool>(1); // Maximum 1 compiler job at a time
 				thread_pool->enqueue(builder);
 			} else {
 				builder();
 			}
+#endif
 			return Error::OK;
 		} else {
 			return Error::ERR_FILE_CANT_OPEN;

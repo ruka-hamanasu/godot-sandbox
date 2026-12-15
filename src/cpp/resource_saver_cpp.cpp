@@ -76,7 +76,9 @@ add_sandbox_program_at(example.elf ../src
 )";
 
 void ResourceFormatSaverCPP::init() {
-	thread_pool = std::make_unique<riscv::ThreadPool>(1); // Maximum 1 compiler job at a time
+	// The compiler thread starts with the first asynchronous build (_save), not here: a game
+	// that never builds C++ needs no idle thread, and a web export without threads cannot
+	// start one (std::thread throws, and loading the extension fails).
 	cpp_saver.instantiate();
 	// Register the CPPScript resource saver
 	ResourceSaver::get_singleton()->add_resource_format_saver(cpp_saver);
@@ -418,9 +420,16 @@ Error ResourceFormatSaverCPP::_save(const Ref<Resource> &p_resource, const Strin
 			};
 
 			// If async compilation is enabled, enqueue the builder to the thread pool
-			if (SandboxProjectSettings::async_compilation())
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+			constexpr bool can_thread = false; // a web build without threads
+#else
+			constexpr bool can_thread = true;
+#endif
+			if (can_thread && SandboxProjectSettings::async_compilation()) {
+				if (!thread_pool)
+					thread_pool = std::make_unique<riscv::ThreadPool>(1); // Maximum 1 compiler job at a time
 				thread_pool->enqueue(builder);
-			else {
+			} else {
 				builder();
 			}
 			return Error::OK;

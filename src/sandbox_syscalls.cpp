@@ -4,6 +4,7 @@
 #include "syscalls.h"
 
 #include <algorithm>
+#include <cstring>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -5258,6 +5259,117 @@ void Sandbox::initialize_syscalls_runtime() {
 }
 
 namespace {
+// A counted custom instruction (gdscript/compiler/syscall_abi.h) enters its handler
+// without publishing PC: libriscv's dispatch keeps the position to itself, in the
+// interpreter and in translated code alike, and hands a custom instruction only its
+// word. So an error the handler raised was reported at the last full system call, the
+// line before the one at fault ("Invalid operands" for `"a" - 1`). Nothing is added on
+// the way in; only when a handler throws, this works out which instruction it was and
+// publishes it, so that the error, its backtrace and ApiScript's line name it.
+//
+// The candidates are the instructions in the execute segment with the same word. The
+// compiler sets each argument register just before the call, from the stack pointer
+// (`addi aN, sp, offset`) or as a constant (`li aN, imm`), so a candidate whose setup
+// gives a different value than the register holds now is not it. Output registers are
+// not compared: the handler may have written them. Of the rest, the one with the most
+// arguments confirmed wins, then one at or after the last published PC (the code runs
+// forward from it), then the nearest. Two sites with the same operation on the same
+// stack slots cannot be told apart: the guess may then name the wrong one of them.
+[[gnu::cold]] [[gnu::noinline]] void publish_counted_call_site(riscv::CPU<RISCV_ARCH> &cpu,
+		uint32_t p_word) {
+	using address_t = riscv::address_type<RISCV_ARCH>;
+	const auto &segment = cpu.current_execute_segment();
+	if (segment.empty()) {
+		return;
+	}
+	const address_t begin = segment.exec_begin();
+	const address_t end = segment.exec_end();
+	auto read = [&](address_t p_at) {
+		uint32_t word;
+		std::memcpy(&word, segment.exec_data(p_at), sizeof(word));
+		return word;
+	};
+	const unsigned inputs = (p_word >> 7) & 0xF; // rd = 16 | inputs
+	const unsigned outputs = (p_word >> 15) & 0x3; // rs1 = 24 | floats | outputs
+	const uint64_t sp = cpu.reg(riscv::REG_SP);
+	const address_t published = cpu.pc();
+	static constexpr unsigned SETUP_WINDOW = 16; // instructions looked back at
+
+	bool found = false;
+	address_t best = 0;
+	int best_score = -1;
+	bool best_after = false;
+	address_t best_distance = 0;
+	for (address_t at = (begin + 3) & ~address_t(3); at + 4 <= end; at += 4) {
+		if (read(at) != p_word) {
+			continue;
+		}
+		int score = 0;
+		bool contradicted = false;
+		uint32_t settled = 0;
+		for (address_t back = at; back >= begin + 4 && (at - back) / 4 < SETUP_WINDOW;) {
+			back -= 4;
+			const uint32_t word = read(back);
+			const unsigned opcode = word & 0x7F;
+			// A branch, jump, system call or other counted call: the setup is behind it.
+			if (opcode == 0x63 || opcode == 0x6F || opcode == 0x67 || opcode == 0x73 || opcode == 0x5B) {
+				break;
+			}
+			const unsigned rd = (word >> 7) & 0x1F;
+			if (rd < riscv::REG_ARG0 || rd >= riscv::REG_ARG0 + inputs) {
+				continue;
+			}
+			const unsigned index = rd - riscv::REG_ARG0;
+			if (settled & (1u << index)) {
+				continue; // a later instruction set it
+			}
+			settled |= 1u << index;
+			const unsigned funct3 = (word >> 12) & 0x7;
+			const unsigned rs1 = (word >> 15) & 0x1F;
+			if (index < outputs || opcode != 0x13 || funct3 != 0 ||
+					(rs1 != 0 && rs1 != riscv::REG_SP)) {
+				continue; // an output, or set some other way: neither for nor against
+			}
+			const int64_t imm = int64_t(int32_t(word) >> 20);
+			const uint64_t expected = (rs1 == 0 ? 0 : sp) + uint64_t(imm);
+			if (uint64_t(cpu.reg(rd)) != expected) {
+				contradicted = true;
+				break;
+			}
+			score++;
+		}
+		if (contradicted) {
+			continue;
+		}
+		const bool after = at >= published;
+		const address_t distance = after ? at - published : published - at;
+		if (!found || score > best_score ||
+				(score == best_score && (after > best_after ||
+						(after == best_after && distance < best_distance)))) {
+			found = true;
+			best = at;
+			best_score = score;
+			best_after = after;
+			best_distance = distance;
+		}
+	}
+	if (found) {
+		cpu.registers().pc = best;
+	}
+}
+
+// Runs a counted instruction's handler; an error it raises names the instruction.
+template <typename Handler>
+inline void run_counted(riscv::CPU<RISCV_ARCH> &cpu, riscv::rv32i_instruction instr,
+		Handler &&p_handler) {
+	try {
+		p_handler();
+	} catch (...) {
+		publish_counted_call_site(cpu, instr.whole);
+		throw;
+	}
+}
+
 template <int64_t Operation>
 const riscv::Instruction<RISCV_ARCH> &counted_operation(
 		riscv::instruction_printer<RISCV_ARCH> printer) {
@@ -5265,7 +5377,7 @@ const riscv::Instruction<RISCV_ARCH> &counted_operation(
 		[](riscv::CPU<RISCV_ARCH> &cpu, riscv::rv32i_instruction instr) {
 			if (int64_t(cpu.reg(riscv::REG_ARG0)) != Operation)
 				cpu.trigger_exception(riscv::UNIMPLEMENTED_INSTRUCTION, instr.whole);
-			machine_t::syscall_handlers[instr.Itype.imm](cpu.machine());
+			run_counted(cpu, instr, [&] { machine_t::syscall_handlers[instr.Itype.imm](cpu.machine()); });
 		}, printer
 	};
 	return instruction;
@@ -5279,7 +5391,7 @@ const riscv::Instruction<RISCV_ARCH> &dictionary_general_operation(
 		[](riscv::CPU<RISCV_ARCH> &cpu, riscv::rv32i_instruction instr) {
 			if (riscv::is_dictionary_operate(int64_t(cpu.reg(riscv::REG_ARG0))))
 				cpu.trigger_exception(riscv::UNIMPLEMENTED_INSTRUCTION, instr.whole);
-			riscv::api_dict_ops(cpu.machine());
+			run_counted(cpu, instr, [&] { riscv::api_dict_ops(cpu.machine()); });
 		}, printer
 	};
 	return instruction;
@@ -5380,7 +5492,7 @@ void Sandbox::initialize_syscalls() {
 	using namespace riscv;
 	static const Instruction<RISCV_ARCH> validated_syscall_instruction{
 		[](CPU<RISCV_ARCH> &cpu, rv32i_instruction instr) {
-			Machine<RISCV_ARCH>::syscall_handlers[instr.Itype.imm](cpu.machine());
+			run_counted(cpu, instr, [&] { Machine<RISCV_ARCH>::syscall_handlers[instr.Itype.imm](cpu.machine()); });
 		},
 		[](char *buffer, size_t len, const CPU<RISCV_ARCH> &,
 				rv32i_instruction instr) -> int {
@@ -5413,7 +5525,7 @@ void Sandbox::initialize_syscalls() {
 								[](CPU<RISCV_ARCH> &cpu, rv32i_instruction word) {
 									if (!gdscript::valid_counted_syscall(word.whole, int64_t(cpu.reg(REG_ARG0))))
 										cpu.trigger_exception(UNIMPLEMENTED_INSTRUCTION, word.whole);
-									api_dict_ops(cpu.machine());
+									run_counted(cpu, word, [&] { api_dict_ops(cpu.machine()); });
 								}, printer
 							};
 							return operate_instruction;
@@ -5424,7 +5536,7 @@ void Sandbox::initialize_syscalls() {
 							[](CPU<RISCV_ARCH> &cpu, rv32i_instruction word) {
 								if (!gdscript::valid_counted_syscall(word.whole, int64_t(cpu.reg(REG_ARG0))))
 									cpu.trigger_exception(UNIMPLEMENTED_INSTRUCTION, word.whole);
-								api_utility(cpu.machine());
+								run_counted(cpu, word, [&] { api_utility(cpu.machine()); });
 							}, printer
 						};
 						return utility_instruction;

@@ -2617,11 +2617,9 @@ const char* diagnostic_code(const std::string& message) {
 void Parser::error(const std::string& message) {
 	const Token& token = peek();
 	if (tolerant()) {
-		const int width = int(token.lexeme.size());
-		const int start = token.column - width;
+		const int width = std::max(int(token.lexeme.size()), 1);
 		m_diagnostics->add(diagnostic_code(message), message, token.line,
-			start > 0 ? start : token.column, token.line,
-			start > 0 ? token.column : token.column + 1);
+			token.column, token.line, token.column + width);
 		throw Recovery{};
 	}
 	throw CompilerException(ErrorType::PARSER_ERROR, message, token.line, token.column);
@@ -2718,16 +2716,16 @@ TypeExpr Parser::parse_type_expr() {
 
 	// `T??` is the doubled suffix, not a type followed by the `??` operator: the
 	// operator form needs a space, the same way `?` must touch the type name.
+	const int type_end_column = type_end.column + int(type_end.lexeme.size());
 	if (check(TokenType::QUESTION_QUESTION) && type_end.line == peek().line &&
-		type_end.column + 2 == peek().column) {
+		type_end_column == peek().column) {
 		error("Unexpected second '?'");
 	}
 
 	if (match(TokenType::QUESTION)) {
 		const Token& question = previous();
-		// Token columns point just past the token, so adjacent one-character '?'
-		// ends exactly one column after the type's final token.
-		if (type_end.line != question.line || type_end.column + 1 != question.column) {
+		// An adjacent '?' starts where the type's final token ends.
+		if (type_end.line != question.line || type_end_column != question.column) {
 			error("'?' must directly follow the type name");
 		}
 		if (type.nullable) {
@@ -2786,7 +2784,7 @@ std::string Parser::parse_type_name(std::vector<TypeExpr>* arguments) {
 	if (!qualified.empty()) {
 		warn("UNRESOLVED_TYPE_HINT", "Qualified type '" + qualified +
 			"' is not resolved yet; the declaration stays untyped",
-			type_token.line, type_token.column - int(type_token.lexeme.size()),
+			type_token.line, type_token.column,
 			int(qualified.size()));
 		return std::string();
 	}
@@ -2880,7 +2878,7 @@ bool Parser::parse_attribute(ExportHint& hint, bool* is_onready,
 		} else {
 			warn("UNSUPPORTED_ANNOTATION", "@" + name.lexeme +
 				" is not implemented yet; it acts as a plain @export",
-				name.line, name.column - int(name.lexeme.size()) - 1,
+				name.line, name.column - 1,
 				int(name.lexeme.size()) + 1);
 		}
 		return true;

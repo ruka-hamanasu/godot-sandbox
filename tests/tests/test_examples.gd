@@ -402,7 +402,7 @@ func tamper():
 func test_modding_compile_error_is_reported():
 	var broken := SafeGDScript.new()
 	broken.set_source_code("func mod_init(a):\n\treturn undefined_name_here\n")
-	assert_engine_error("SafeGDScript: : [Code Generation Error] Undefined variable: undefined_name_here (line 2, column 28)")
+	assert_engine_error("SafeGDScript: : [Code Generation Error] Undefined variable: undefined_name_here (line 2, column 9)")
 	var message : String = broken.get_compile_error()
 	assert_true(message.contains("Undefined variable: undefined_name_here"),
 		"the compiler's diagnostic reaches the loader, got: " + message)
@@ -433,7 +433,7 @@ func test_modding_freeze_handles_a_cyclic_api():
 func test_modding_compile_error_belongs_to_its_own_script():
 	var broken := SafeGDScript.new()
 	broken.set_source_code("func mod_init(a):\n\treturn undefined_name_here\n")
-	assert_engine_error("SafeGDScript: : [Code Generation Error] Undefined variable: undefined_name_here (line 2, column 28)")
+	assert_engine_error("SafeGDScript: : [Code Generation Error] Undefined variable: undefined_name_here (line 2, column 9)")
 	assert_ne(broken.get_compile_error(), "", "the broken script reports its own error")
 
 	var untouched := SafeGDScript.new()
@@ -446,7 +446,7 @@ func test_modding_failed_rebuild_is_not_reported_as_success():
 	assert_eq(script.get_compile_error(), "", "the first build succeeded")
 
 	script.set_source_code("func mod_init(a):\n\treturn undefined_name_here\n")
-	assert_engine_error("SafeGDScript: : [Code Generation Error] Undefined variable: undefined_name_here (line 2, column 28)")
+	assert_engine_error("SafeGDScript: : [Code Generation Error] Undefined variable: undefined_name_here (line 2, column 9)")
 	assert_ne(script.get_compile_error(), "",
 		"the failed rebuild is reported, even though the previous ELF is still there")
 

@@ -61,12 +61,12 @@ static SafeGDScriptLanguage *safegdscript_language;
 
 void SafeGDScriptLanguage::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("editor_validate", "script", "path", "functions", "errors",
-			"warnings", "safe_lines"), &SafeGDScriptLanguage::editor_validate,
-			DEFVAL(true), DEFVAL(true), DEFVAL(true), DEFVAL(true));
-	ClassDB::bind_method(D_METHOD("editor_complete", "code", "path", "owner"),
-			&SafeGDScriptLanguage::editor_complete, DEFVAL(nullptr));
-	ClassDB::bind_method(D_METHOD("editor_lookup", "code", "symbol", "path", "owner"),
-			&SafeGDScriptLanguage::editor_lookup, DEFVAL(nullptr));
+			"warnings", "safe_lines", "restricted"), &SafeGDScriptLanguage::editor_validate,
+			DEFVAL(true), DEFVAL(true), DEFVAL(true), DEFVAL(true), DEFVAL(false));
+	ClassDB::bind_method(D_METHOD("editor_complete", "code", "path", "owner", "restricted"),
+			&SafeGDScriptLanguage::editor_complete, DEFVAL(nullptr), DEFVAL(false));
+	ClassDB::bind_method(D_METHOD("editor_lookup", "code", "symbol", "path", "owner", "restricted"),
+			&SafeGDScriptLanguage::editor_lookup, DEFVAL(nullptr), DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("editor_make_template", "template", "class_name", "base_class_name"),
 			&SafeGDScriptLanguage::editor_make_template);
 	ClassDB::bind_method(D_METHOD("editor_built_in_templates", "base"),
@@ -91,18 +91,37 @@ void SafeGDScriptLanguage::_bind_methods() {
 			&SafeGDScriptLanguage::test_at_line);
 }
 
+namespace {
+// Set while an editor request is for text that may be someone else's: the compiler
+// then parses it only in the compiler sandbox, as a restricted Sandbox's scripts are
+// compiled, and nothing falls back to parsing it in-process. The editor's own
+// requests (the ScriptLanguageExtension virtuals) leave it off.
+thread_local bool restricted_analysis = false;
+
+struct RestrictedAnalysis {
+	const bool previous;
+	explicit RestrictedAnalysis(bool p_restricted) : previous(restricted_analysis) {
+		restricted_analysis = p_restricted;
+	}
+	~RestrictedAnalysis() { restricted_analysis = previous; }
+};
+} // namespace
+
 Dictionary SafeGDScriptLanguage::editor_validate(const String &p_script, const String &p_path,
-		bool p_functions, bool p_errors, bool p_warnings, bool p_safe_lines) const {
+		bool p_functions, bool p_errors, bool p_warnings, bool p_safe_lines, bool p_restricted) const {
+	const RestrictedAnalysis scope(p_restricted);
 	return _validate(p_script, p_path, p_functions, p_errors, p_warnings, p_safe_lines);
 }
 
 Dictionary SafeGDScriptLanguage::editor_complete(const String &p_code, const String &p_path,
-		Object *p_owner) const {
+		Object *p_owner, bool p_restricted) const {
+	const RestrictedAnalysis scope(p_restricted);
 	return _complete_code(p_code, p_path, p_owner);
 }
 
 Dictionary SafeGDScriptLanguage::editor_lookup(const String &p_code, const String &p_symbol,
-		const String &p_path, Object *p_owner) const {
+		const String &p_path, Object *p_owner, bool p_restricted) const {
+	const RestrictedAnalysis scope(p_restricted);
 	return _lookup_code(p_code, p_symbol, p_path, p_owner);
 }
 
@@ -1138,7 +1157,7 @@ std::string analysis_cache_key(const String &p_source, const String &p_path,
 	return std::string(p_path.utf8().get_data()) + "\n" +
 			std::string(source_utf8.get_data(), size_t(source_utf8.length())) + "\nctx=" +
 			std::string(context_utf8.get_data(), size_t(context_utf8.length())) + "\n" +
-			gdscript_compiler::policy_name();
+			gdscript_compiler::policy_name() + (restricted_analysis ? ":restricted" : "");
 }
 
 bool validate_with_compiler(const String &p_source, const String &p_path,
@@ -1151,12 +1170,12 @@ bool validate_with_compiler(const String &p_source, const String &p_path,
 		return true;
 	}
 
-	GDScriptCompilerBackend &compiler = gdscript_compiler::backend_for(false);
+	GDScriptCompilerBackend &compiler = gdscript_compiler::backend_for(restricted_analysis);
 	if (!compiler.available()) {
 		return false;
 	}
 	// prepare() resets sticky inputs so validation inherits nothing from a prior compile.
-	gdscript_compiler::prepare(compiler, false, base_sources, p_path);
+	gdscript_compiler::prepare(compiler, restricted_analysis, base_sources, p_path);
 
 	ValidationResult result;
 	if (!compiler.validate(p_source, result)) {
@@ -1183,17 +1202,21 @@ bool analyze_with_compiler(const String &p_source, const String &p_path, uint32_
 		return gdscript::decode_source_model(cached->data(), cached->size(), r_model);
 	}
 	auto analyze_in_process = [&]() {
+		if (restricted_analysis) {
+			// Not someone else's text: that is parsed in the sandbox or not at all.
+			return false;
+		}
 		const CharString source = p_source.utf8();
 		const CharString path = canonical_path.utf8();
 		r_model = gdscript::analyze_source(std::string(source.get_data(), source.length()),
 				std::string(path.get_data(), path.length()), p_flags, caret_line, caret_column);
 		return true;
 	};
-	GDScriptCompilerBackend &compiler = gdscript_compiler::backend_for(false);
+	GDScriptCompilerBackend &compiler = gdscript_compiler::backend_for(restricted_analysis);
 	if (!compiler.available() || !compiler.can_analyze()) {
 		return analyze_in_process();
 	}
-	gdscript_compiler::prepare(compiler, false,
+	gdscript_compiler::prepare(compiler, restricted_analysis,
 			base_sources, canonical_path);
 	GDScriptCompilerBackend::AnalysisRequest request;
 	request.source = p_source;
@@ -1904,7 +1927,7 @@ Dictionary SafeGDScriptLanguage::_validate(const String &p_script, const String 
 	if (p_validate_safe_lines) flags |= gdscript::ANALYZE_SAFE_LINES;
 	gdscript::SourceModel model;
 	const bool analyzed = analyze_with_compiler(p_script, p_path, flags, 0, 0, model);
-	if (!analyzed) {
+	if (!analyzed && !restricted_analysis) {
 		const CharString source = p_script.utf8();
 		const CharString path = p_path.utf8();
 		model = gdscript::analyze_source(std::string(source.get_data(), source.length()),
@@ -1915,6 +1938,16 @@ Dictionary SafeGDScriptLanguage::_validate(const String &p_script, const String 
 	const bool wants_diagnostics = p_validate_errors || p_validate_warnings;
 	ValidationResult validation;
 	const bool validated = wants_diagnostics && validate_with_compiler(p_script, p_path, validation);
+	if (restricted_analysis && wants_diagnostics && !validated) {
+		// Nothing checked the text: say so, rather than call it valid.
+		gdscript::SourceDiagnostic diagnostic;
+		diagnostic.severity = gdscript::DiagnosticSeverity::ERROR;
+		diagnostic.code = "COMPILER_UNAVAILABLE";
+		diagnostic.message = "The compiler sandbox is not available, so this script was not checked";
+		diagnostic.path = std::string(p_path.utf8().get_data());
+		diagnostic.range = {1, 1, 1, 2};
+		model.diagnostics.push_back(std::move(diagnostic));
+	}
 	if (validated && !validation.valid) {
 		bool duplicate = false;
 		for (const gdscript::SourceDiagnostic &diagnostic : model.diagnostics) {

@@ -46,6 +46,7 @@ private:
 	bool is_alpha(char c) const;
 	bool is_alphanumeric(char c) const;
 
+	Token make_token(TokenType type) const;
 	void add_token(TokenType type);
 	void add_token(TokenType type, int64_t value);
 	void add_token(TokenType type, double value);
@@ -64,6 +65,9 @@ private:
 	std::vector<std::pair<int, std::string>> m_doc_comments;
 
 	size_t m_start = 0;
+	// Where the token being scanned starts (m_line and m_column are where scanning is).
+	int m_start_line = 1;
+	int m_start_column = 1;
 	size_t m_current = 0;
 	int m_line = 1;
 	int m_column = 1;

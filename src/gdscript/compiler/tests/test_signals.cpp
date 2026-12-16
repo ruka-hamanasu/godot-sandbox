@@ -390,7 +390,7 @@ static void test_a_default_on_a_signal_parameter_is_refused() {
 	// At the parameter, not at the ')' the check runs after.
 	const CompilerException across_lines = compile_failure("signal sig(\n\ta = 1\n)\n");
 	assert(across_lines.line() == 2);
-	assert(across_lines.column() == 3); // the tab, then the name
+	assert(across_lines.column() == 2); // the name, after the tab
 
 	std::cout << "  ✓ a signal parameter cannot have a default, reported at it" << std::endl;
 }

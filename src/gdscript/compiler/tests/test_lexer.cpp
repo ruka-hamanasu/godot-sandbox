@@ -453,6 +453,31 @@ void test_unterminated_string_stops_at_the_line() {
 	std::cout << "  ✓ Unterminated string test passed" << std::endl;
 }
 
+// A token is where it starts, as in Godot: an error about it then names its first
+// column, not the one after it.
+void test_tokens_are_placed_where_they_start() {
+	std::cout << "Testing token positions..." << std::endl;
+
+	Lexer lexer("func run():\n\tprint(nope_x)\n\tvar s = \"\"\"a\nb\"\"\"\n");
+	const auto tokens = lexer.tokenize();
+	auto find = [&](const std::string& lexeme) -> const Token& {
+		for (const Token& token : tokens) {
+			if (token.lexeme == lexeme) return token;
+		}
+		assert(false && "token not found");
+		throw std::runtime_error("unreachable");
+	};
+	assert(find("func").line == 1 && find("func").column == 1);
+	assert(find("run").column == 6);
+	assert(find("print").line == 2 && find("print").column == 2);
+	assert(find("nope_x").column == 8); // after print(
+	// A string that spans lines is where it opens.
+	const Token& text = find("\"\"\"a\nb\"\"\"");
+	assert(text.line == 3 && text.column == 10);
+
+	std::cout << "  ✓ Tokens are placed where they start" << std::endl;
+}
+
 int main() {
 	std::cout << "\n=== Running Lexer Tests ===" << std::endl;
 
@@ -480,6 +505,7 @@ int main() {
 		test_triple_quoted_strings();
 		test_plain_strings_span_lines();
 		test_unterminated_string_stops_at_the_line();
+		test_tokens_are_placed_where_they_start();
 
 		std::cout << "\n✅ All lexer tests passed!" << std::endl;
 		return 0;

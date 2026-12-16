@@ -15,13 +15,15 @@ public:
 	// Editor-only adapters used by the integration suite. They intentionally
 	// delegate to the ScriptLanguageExtension virtuals so tests cover the same
 	// marshalling that the editor consumes.
+	// p_restricted: the text may be someone else's, so it is parsed and compiled only
+	// in the compiler sandbox (gdscript.elf), never in-process.
 	Dictionary editor_validate(const String &p_script, const String &p_path,
 			bool p_functions = true, bool p_errors = true, bool p_warnings = true,
-			bool p_safe_lines = true) const;
+			bool p_safe_lines = true, bool p_restricted = false) const;
 	Dictionary editor_complete(const String &p_code, const String &p_path,
-			Object *p_owner = nullptr) const;
+			Object *p_owner = nullptr, bool p_restricted = false) const;
 	Dictionary editor_lookup(const String &p_code, const String &p_symbol,
-			const String &p_path, Object *p_owner = nullptr) const;
+			const String &p_path, Object *p_owner = nullptr, bool p_restricted = false) const;
 	Ref<Script> editor_make_template(const String &p_template, const String &p_class_name,
 			const String &p_base_class_name) const;
 	TypedArray<Dictionary> editor_built_in_templates(const StringName &p_object) const;

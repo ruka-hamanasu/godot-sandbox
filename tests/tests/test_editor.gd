@@ -357,6 +357,25 @@ func test_editor_completion_types_a_struct_receiver_from_the_model():
 	var displays := _displays(_complete_at(source, "res://struct_model.sgd").options)
 	assert_true(displays.has("weight"), str(displays.size()))
 
+# Someone else's text is parsed in the compiler sandbox only (restricted), and
+# answers as the editor's own requests do.
+func test_restricted_requests_answer_as_the_editor_does():
+	var language := _language()
+	var source := "func go():\n\tvar unused = 1\n\tprint(nope)\n"
+	var mine := language.editor_validate(source, "res://restricted.sgd", false, true, true, false)
+	var theirs := language.editor_validate(source, "res://restricted.sgd", false, true, true, false, true)
+	assert_false(theirs.valid, "a restricted check finds the error")
+	assert_eq(theirs.errors.map(func(e): return [e.line, e.message]),
+		mine.errors.map(func(e): return [e.line, e.message]), "the same errors")
+	assert_eq(theirs.warnings.map(func(w): return w.code),
+		mine.warnings.map(func(w): return w.code), "the same warnings")
+	var marker := String.chr(0xFFFF)
+	var completion := language.editor_complete("func go():\n\tvar v := Vector2()\n\tv.le" + marker + "\n",
+		"res://restricted.sgd", null, true)
+	var names: Array = completion.options.map(func(o): return o.display)
+	assert_has(names, "length(", "a restricted completion knows the receiver's type")
+	language.free()
+
 func test_editor_errors_carry_the_column_the_problem_starts_at():
 	var missing := _validate("var x = \n", "res://column.sgd", false, true, false, false)
 	assert_false(missing.valid)

@@ -55,8 +55,10 @@
 			<param index="0" name="code" type="String" />
 			<param index="1" name="path" type="String" />
 			<param index="2" name="owner" type="Object" default="null" />
+			<param index="3" name="restricted" type="bool" default="false" />
 			<description>
 				Returns the code completion options for [param code]. The caret position is marked in [param code] with the character [code]U+FFFF[/code].
+				With [param restricted], [param code] is parsed only in the compiler sandbox ([code]gdscript.elf[/code]), as a restricted [Sandbox]'s scripts are compiled, never in the game's own process: use it for code that may come from someone else. When the compiler sandbox is not available, the options are only what a scan of the caret's line suggests, such as every built-in type's members after a [code].[/code].
 				[b]Note:[/b] This method is used internally by the engine and is exposed for testing.
 			</description>
 		</method>
@@ -75,8 +77,9 @@
 			<param index="1" name="symbol" type="String" />
 			<param index="2" name="path" type="String" />
 			<param index="3" name="owner" type="Object" default="null" />
+			<param index="4" name="restricted" type="bool" default="false" />
 			<description>
-				Resolves [param symbol] in [param code] to the location the script editor's [b]Look Up Symbol[/b] action should open.
+				Resolves [param symbol] in [param code] to the location the script editor's [b]Look Up Symbol[/b] action should open. [param restricted] is as in [method editor_complete].
 				[b]Note:[/b] This method is used internally by the engine and is exposed for testing.
 			</description>
 		</method>
@@ -119,8 +122,10 @@
 			<param index="3" name="errors" type="bool" default="true" />
 			<param index="4" name="warnings" type="bool" default="true" />
 			<param index="5" name="safe_lines" type="bool" default="true" />
+			<param index="6" name="restricted" type="bool" default="false" />
 			<description>
 				Compiles [param script] without running it. Returns whether the script is valid, along with the errors, warnings, and the function list the script editor displays. The remaining parameters select which of these are included.
+				With [param restricted], [param script] is parsed and compiled only in the compiler sandbox ([code]gdscript.elf[/code]), as a restricted [Sandbox]'s scripts are, never in the game's own process: use it for a script that may come from someone else. When the compiler sandbox is not available, the result is not valid and its one error says the script was not checked.
 				[b]Note:[/b] This method is used internally by the engine and is exposed for testing.
 			</description>
 		</method>

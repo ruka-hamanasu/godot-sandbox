@@ -49,6 +49,8 @@ Lexer::Lexer(std::string source) : m_source(std::move(source)) {
 std::vector<Token> Lexer::tokenize() {
 	while (!is_at_end()) {
 		m_start = m_current;
+		m_start_line = m_line;
+		m_start_column = m_column;
 		scan_token();
 	}
 
@@ -750,9 +752,20 @@ bool Lexer::is_alphanumeric(char c) const {
 	return is_alpha(c) || is_digit(c);
 }
 
-void Lexer::add_token(TokenType type) {
+// A token is placed where it starts, as Godot's own tokens are, so that an error names
+// the column its token begins at (`Undefined variable: y` points at `y`, not past it).
+// The layout tokens a lexer makes up (INDENT, DEDENT, the end of the file) have no text
+// of their own and stay where scanning is.
+Token Lexer::make_token(TokenType type) const {
 	std::string text = m_source.substr(m_start, m_current - m_start);
-	m_tokens.emplace_back(type, text, m_line, m_column);
+	const bool synthesized = type == TokenType::INDENT || type == TokenType::DEDENT ||
+		type == TokenType::EOF_TOKEN || m_current == m_start;
+	return Token(type, std::move(text), synthesized ? m_line : m_start_line,
+		synthesized ? m_column : m_start_column);
+}
+
+void Lexer::add_token(TokenType type) {
+	m_tokens.push_back(make_token(type));
 	if (type == TokenType::NEWLINE) {
 		m_statement_start = true;
 		m_type_header = false;
@@ -762,22 +775,19 @@ void Lexer::add_token(TokenType type) {
 }
 
 void Lexer::add_token(TokenType type, int64_t value) {
-	std::string text = m_source.substr(m_start, m_current - m_start);
-	Token token(type, text, m_line, m_column);
+	Token token = make_token(type);
 	token.value = value;
 	m_tokens.push_back(token);
 }
 
 void Lexer::add_token(TokenType type, double value) {
-	std::string text = m_source.substr(m_start, m_current - m_start);
-	Token token(type, text, m_line, m_column);
+	Token token = make_token(type);
 	token.value = value;
 	m_tokens.push_back(token);
 }
 
 void Lexer::add_token(TokenType type, const std::string& value) {
-	std::string text = m_source.substr(m_start, m_current - m_start);
-	Token token(type, text, m_line, m_column);
+	Token token = make_token(type);
 	token.value = value;
 	m_tokens.push_back(token);
 }

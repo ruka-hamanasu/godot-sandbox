@@ -77,6 +77,21 @@ static void test_parser_error_has_a_location() {
 	std::cout << "  ✓ a parser error carries its line and column" << std::endl;
 }
 
+// An error names the column its subject starts at, as Godot's do: the editor
+// underlines from there.
+static void test_errors_point_at_what_they_name() {
+	CompilerError error = failing_compile("func f():\n\tprint(nope)\n");
+	assert(error.line == 2 && error.column == 8); // nope, not the ')' after it
+
+	error = failing_compile("func f():\n\tvar x: int = \"a\"\n\treturn x\n");
+	assert(error.line == 2 && error.column == 6); // x, not the ':' after it
+
+	error = failing_compile("func f():\n\treturn 1\n\nfunc g)\n");
+	assert(error.line == 4 && error.column == 7); // the ')'
+
+	std::cout << "  ✓ an error points at what it names" << std::endl;
+}
+
 static void test_codegen_error_names_the_function() {
 	// An unknown struct field is caught while lowering to IR, the one place the
 	// compiler knows a location, the enclosing function and a hint all at once.
@@ -189,6 +204,7 @@ int main() {
 	test_error_is_cleared_by_a_later_success();
 	test_lexer_error_has_a_location();
 	test_parser_error_has_a_location();
+	test_errors_point_at_what_they_name();
 	test_unclosed_bracket_points_at_the_bracket();
 	test_codegen_error_names_the_function();
 	test_message_has_no_type_prefix();
